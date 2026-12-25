@@ -8,7 +8,7 @@ from pathlib import Path
 
 from lib.data import fetch_session_aggregates, get_globex_session_open
 from lib.indicators import adr
-from lib.market_hours import is_module_a_window, now_et
+from lib.market_hours import is_module_a_window, now_et, previous_session_open_datetime
 from lib.telegram import send_error_alert, send_message
 
 STATE_DIR = Path(__file__).resolve().parent.parent / "state"
@@ -53,9 +53,9 @@ def _fmt(value: float, decimals: int) -> str:
     return f"{value:,.{decimals}f}"
 
 
-def compute_levels(ticker: str):
+def compute_levels(ticker: str, opening=None):
     """Pure computation; returns dict of levels for one ticker."""
-    open_time, open_price = get_globex_session_open(ticker)
+    open_time, open_price = opening or get_globex_session_open(ticker)
     # ADR(10) is computed from 5m bars aggregated into Globex daily sessions
     # (Mon 18:00 ET → Tue 17:00 ET = "Tuesday's session", etc.). Sidesteps
     # yfinance daily-bar labelling quirks. Only fully-settled sessions are
@@ -99,7 +99,8 @@ def format_message(per_ticker: dict) -> str:
 def run(send=send_message, persist: bool = True) -> None:
     force = _force_run_enabled()
 
-    if not is_module_a_window():
+    now = now_et()
+    if not is_module_a_window(now):
         if force:
             print(
                 f"Module A: outside push window ({now_et().isoformat()}) "
@@ -113,7 +114,7 @@ def run(send=send_message, persist: bool = True) -> None:
 
     # Per-day dedup — only one push per ET trading day
     state = load_state()
-    today_et = now_et().strftime("%Y-%m-%d")
+    today_et = now.strftime("%Y-%m-%d")
     if state.get("last_push_date") == today_et and not force:
         print(
             f"Module A: already pushed today ({today_et}), skip "
@@ -121,9 +122,35 @@ def run(send=send_message, persist: bool = True) -> None:
         )
         return
 
-    results = {}
+    # The shared helper may fall back to an older bar. Validate both
+    # timestamps before computing ADR, even for a forced run.
+    expected = previous_session_open_datetime(now)
+    openings = {}
     for tkr, _name, _dec in TICKERS:
-        results[tkr] = compute_levels(tkr)
+        try:
+            opening = get_globex_session_open(tkr)
+        except RuntimeError as exc:
+            # Only known no-data cases are retryable without an error alert.
+            if not str(exc).startswith((
+                "No 5m data available", "Could not locate Globex session open bar",
+                "yfinance returned empty intraday bars",
+            )):
+                raise
+            print(f"Module A: {tkr} expected={expected.isoformat()} actual=missing ({exc}), skip")
+            continue
+
+        actual = opening[0] if opening else None
+        if actual != expected:
+            stamp = actual.isoformat() if actual is not None else "missing"
+            print(f"Module A: {tkr} expected={expected.isoformat()} actual={stamp}, skip")
+            continue
+        print(f"Module A: {tkr} expected={expected.isoformat()} actual={actual.isoformat()}, validated")
+        openings[tkr] = opening
+
+    if len(openings) != len(TICKERS):
+        return
+
+    results = {tkr: compute_levels(tkr, opening) for tkr, opening in openings.items()}
 
     text = format_message(results)
     send(text)

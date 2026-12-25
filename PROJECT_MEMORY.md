@@ -6,7 +6,7 @@
 
 ## 架構與限制
 
-- `modules/daily_range.py`：Module A 每日操作區間。
+- `modules/daily_range.py`：Module A 在計算 ADR 前驗證 NQ、YM 開盤棒均為本次美東 18:00，避免共用函式回退至休市前報價。FORCE_RUN 也須驗證。記錄預期與實際時間，僅發送成功後更新 last_push_date。
 - `modules/ema_cross_60m.py`：Module B 60m EMA5/10 交叉；state、stale 判斷與 dedup 使用交叉 K 棒原始索引時間。
 - `modules/exhaustion_signal.py`：Module C 以 60m 主趨勢與 5m 反向交叉產生每趨勢一次的進場訊號。
 - `modules/telegram_formatters.py`：純函式訊息組裝，沒有資料抓取、目前時間或 Telegram 副作用，可離線測試。
