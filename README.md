@@ -122,7 +122,8 @@ python3 -m unittest tests.test_telegram_formatters
 - 訊息含 Markdown 特殊字元 (`_`、`*` 等) 可能被解析錯誤；目前已用 backticks 包價格
 
 ### yfinance 抓不到資料
-- 已內建 3 次重試
+- 每次下載最多嘗試 3 次。Module C 僅在有效視窗內且尚未通知時查 5m，依序嘗試 5d、1mo、5d，取得資料即停止。最新 5m 必須對應目前時間最近已收盤的 K 棒，Yahoo 延遲時可能漏訊。
+- Module C 行情失敗只跳過受影響商品，Actions 仍標示失敗並嘗試提交成功商品的狀態。兩商品共用 state/module_c_data_alert.json，從上次行情警告起一小時內只記錄日誌。若狀態未成功推回 GitHub，下輪可能重複通知。
 - 偶爾 Yahoo Finance API 會短暫掛掉 → 接受偶發漏訊
 - 確認 ticker 寫法為 `NQ=F`、`YM=F`（大寫，等號 F）
 

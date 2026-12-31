@@ -10,7 +10,8 @@
 - `modules/ema_cross_60m.py`：Module B 60m EMA5/10 交叉；state、stale 判斷與 dedup 使用交叉 K 棒原始索引時間。
 - `modules/exhaustion_signal.py`：Module C 以 60m 主趨勢與 5m 反向交叉產生每趨勢一次的進場訊號。
 - `modules/telegram_formatters.py`：純函式訊息組裝，沒有資料抓取、目前時間或 Telegram 副作用，可離線測試。
-- 不更動交易策略、交叉判定、state schema、dedup、排程或資料抓取行為。
+- 保留交易策略、交叉判定、交易 state schema、進場去重與排程。
+- Module C 先確認視窗與進場旗標，再按需查 5m（5d 空回應時可改查 1mo，拒絕過期資料）。行情失敗按商品隔離，另以 state/module_c_data_alert.json 記錄兩商品共用的一小時提醒間隔。Actions 即使失敗也需提交已完成的狀態。
 
 ## 目前訊息格式
 

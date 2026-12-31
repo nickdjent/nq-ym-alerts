@@ -114,7 +114,7 @@ def fetch_daily_bars(ticker: str, days: int = 30) -> pd.DataFrame:
 
 
 def fetch_intraday_bars(
-    ticker: str, interval: str, period: str = "5d"
+    ticker: str, interval: str, period: str = "5d", *, fallback_period: str | None = None
 ) -> pd.DataFrame:
     """
     Intraday bars with the last (not-yet-closed) bar dropped.
@@ -124,10 +124,14 @@ def fetch_intraday_bars(
     if interval not in _INTERVAL_TO_TIMEDELTA:
         raise ValueError(f"Unsupported interval: {interval}")
 
+    # Keep the same three-attempt budget even when changing Yahoo ranges.
+    periods = iter((period, fallback_period or period, period))
+
     def _do():
+        requested = next(periods, period)
         df = yf.download(
             ticker,
-            period=period,
+            period=requested,
             interval=interval,
             auto_adjust=False,
             progress=False,
@@ -135,8 +139,10 @@ def fetch_intraday_bars(
         )
         if df is None or df.empty:
             raise RuntimeError(
-                f"yfinance returned empty intraday bars for {ticker} {interval}"
+                f"yfinance returned empty intraday bars for {ticker} {interval} ({requested})"
             )
+        if requested != period:
+            print(f"{ticker} {interval}: using fallback period={requested}")
         return df
 
     df = _retry(_do)

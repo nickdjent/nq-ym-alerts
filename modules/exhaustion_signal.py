@@ -8,6 +8,7 @@ cross occurs within 3 hours of the 60m cross.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from datetime import datetime, timedelta
@@ -66,7 +67,10 @@ def load_state(ticker: str) -> dict:
 
 def save_state(ticker: str, state: dict) -> None:
     """Atomic write: write to .tmp then os.rename over target."""
-    path = _ticker_to_state_path(ticker)
+    _write_json(_ticker_to_state_path(ticker), state)
+
+
+def _write_json(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with tmp.open("w", encoding="utf-8") as f:
@@ -84,25 +88,40 @@ def _parse_iso_et(s: str) -> datetime:
     return dt
 
 
+class BarsUnavailable(RuntimeError):
+    pass
+
+
+def _bars(ticker: str, interval: str) -> pd.DataFrame:
+    hourly = interval == "60m"
+    try:
+        if hourly:
+            df = fetch_intraday_bars(ticker, "60m", "30d")
+        else:
+            df = fetch_intraday_bars(ticker, "5m", "5d", fallback_period="1mo")
+    except Exception as exc:
+        print(f"{ticker} {interval} download failed: {type(exc).__name__}: {exc}")
+        raise BarsUnavailable(f"{ticker} {interval} 抓取失敗") from exc
+
+    minimum = MIN_BARS_60M if hourly else MIN_BARS_5M
+    if len(df) < minimum:
+        raise BarsUnavailable(f"{ticker} {interval} 僅 {len(df)} 根")
+    if not df.index.is_monotonic_increasing or not df.index.is_unique:
+        raise BarsUnavailable(f"{ticker} {interval} 時間索引異常")
+    if not all(math.isfinite(v) for v in df.to_numpy().flat):
+        raise BarsUnavailable(f"{ticker} {interval} 行情數值異常")
+    if not hourly:
+        expected = pd.Timestamp(now_et()).floor("5min") - pd.Timedelta(minutes=5)
+        if df.index[-1] != expected:
+            raise BarsUnavailable(f"{ticker} 5m 最新 {df.index[-1]}，預期 {expected}")
+    return df
+
+
 def process_ticker(ticker: str, name: str, send=send_message) -> dict:
     """Run the full state machine for one ticker; returns updated state."""
     state = load_state(ticker)
 
-    df_60m = fetch_intraday_bars(ticker, "60m", "30d")
-    df_5m = fetch_intraday_bars(ticker, "5m", "5d")
-
-    if len(df_60m) < MIN_BARS_60M:
-        print(
-            f"Module C ({name}): 60m bars only {len(df_60m)}, "
-            f"need >= {MIN_BARS_60M}, skip"
-        )
-        return state
-    if len(df_5m) < MIN_BARS_5M:
-        print(
-            f"Module C ({name}): 5m bars only {len(df_5m)}, "
-            f"need >= {MIN_BARS_5M}, skip"
-        )
-        return state
+    df_60m = _bars(ticker, "60m")
 
     # (c) Detect a new 60m cross
     df_60m = df_60m.copy()
@@ -147,6 +166,17 @@ def process_ticker(ticker: str, name: str, send=send_message) -> dict:
         )
         return state
 
+    if state["alerted_entry"]:
+        print(
+            f"Module C ({name}): entry signal already alerted for "
+            f"this 60m cross, skip"
+        )
+        return state
+
+    if now.hour == 18 and now.minute < 5:
+        # No closed 5m bar yet after the daily break.
+        return state
+    df_5m = _bars(ticker, "5m")
     # (e) Detect 5m cross within window, only if it happened on latest closed bar
     df_5m = df_5m.copy()
     df_5m["ema5"] = ema(df_5m["Close"], 5)
@@ -192,13 +222,6 @@ def process_ticker(ticker: str, name: str, send=send_message) -> dict:
         )
         return state
 
-    if state["alerted_entry"]:
-        print(
-            f"Module C ({name}): entry signal already alerted for "
-            f"this 60m cross, skip"
-        )
-        return state
-
     text = format_entry_signal_alert(name, active_dir, cross_dt)
     send(text)
     state["alerted_entry"] = True
@@ -206,7 +229,7 @@ def process_ticker(ticker: str, name: str, send=send_message) -> dict:
     return state
 
 
-def run(send=send_message, persist: bool = True) -> None:
+def run(send=send_message, persist: bool = True) -> bool:
     if not is_market_open():
         if _force_run_enabled():
             print(
@@ -215,22 +238,44 @@ def run(send=send_message, persist: bool = True) -> None:
             )
         else:
             print(f"Module C: market closed ({now_et().isoformat()}), exit 0")
-            return
+            return True
 
+    failures = []
     for tkr, name in TICKERS:
-        new_state = process_ticker(tkr, name, send=send)
+        try:
+            new_state = process_ticker(tkr, name, send=send)
+        except BarsUnavailable as exc:
+            print(f"Module C: {exc}")
+            failures.append(str(exc))
+            continue
         if persist:
             save_state(tkr, new_state)
+
+    if not failures:
+        return True
+
+    # Share one cooldown across symbols and ephemeral Actions runners.
+    path = STATE_DIR / "module_c_data_alert.json"
+    now = now_et()
+    if persist and path.exists():
+        last = _parse_iso_et(json.loads(path.read_text())["sent_at"])
+        if timedelta(0) <= now - last < timedelta(hours=1):
+            print("Module C: suppressing repeated data alert within 1h")
+            return False
+    send("⚠️ Module C 行情異常，已跳過受影響商品（每小時最多提醒一次）"
+         + f"\n{now:%Y-%m-%d %H:%M} ET\n" + "\n".join(failures))
+    if persist:
+        _write_json(path, {"sent_at": now.isoformat()})
+    return False
 
 
 def main() -> int:
     try:
-        run()
+        return 0 if run() else 1
     except Exception as e:  # noqa: BLE001
         send_error_alert("Module C", e)
         print(f"Module C failed: {type(e).__name__}: {e}")
         return 1
-    return 0
 
 
 if __name__ == "__main__":
